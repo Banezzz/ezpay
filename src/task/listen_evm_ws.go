@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sort"
@@ -23,16 +24,28 @@ type evmLogHandler func(*ethclient.Client, types.Log, int64)
 type evmNodeResolver func() (*mdb.RpcNode, bool)
 
 const (
-	evmBackfillBlockWindow uint64 = 1200
-	evmBackfillChunkSize   uint64 = 200
+	evmBackfillBlockWindow      uint64 = 1200
+	evmBackfillChunkSize        uint64 = config.DefaultEVMBackfillChunkSize
+	minEvmBackfillChunkSize     uint64 = config.MinEVMBackfillChunkSize
+	maxEvmFilterTopicRecipients int    = 32
 )
+
+type rpcCodedError interface {
+	ErrorCode() int
+}
+
+type evmLogDedupeKey struct {
+	blockHash common.Hash
+	txHash    common.Hash
+	index     uint
+}
 
 // runEvmWsLogListener connects using resolveNode, subscribes to Transfer logs,
 // and dispatches each log to handleLog. It retries on transient errors
 // with exponential backoff. The ctx lets the caller trigger a clean
 // exit — e.g. when admin disables the chain, the caller cancels the
 // context and the function returns instead of reconnecting forever.
-func runEvmWsLogListener(ctx context.Context, logPrefix string, resolveNode evmNodeResolver, query ethereum.FilterQuery, handleLog evmLogHandler) {
+func runEvmWsLogListener(ctx context.Context, network string, logPrefix string, resolveNode evmNodeResolver, query ethereum.FilterQuery, handleLog evmLogHandler) {
 	const (
 		minBackoff       = 2 * time.Second
 		maxBackoff       = 60 * time.Second
@@ -72,7 +85,7 @@ func runEvmWsLogListener(ctx context.Context, logPrefix string, resolveNode evmN
 			continue
 		}
 
-		if !backfillRecentEVMLogs(ctx, client, logPrefix, query, handleLog) {
+		if !backfillRecentEVMLogs(ctx, client, network, logPrefix, query, handleLog) {
 			client.Close()
 			if ctx.Err() != nil {
 				return
@@ -90,7 +103,7 @@ func runEvmWsLogListener(ctx context.Context, logPrefix string, resolveNode evmN
 		}
 
 		logsCh := make(chan types.Log, 256)
-		sub, err := client.SubscribeFilterLogs(ctx, query, logsCh)
+		sub, err := subscribeEvmTransferLogs(ctx, client, logPrefix, query, logsCh)
 		if err != nil {
 			client.Close()
 			markRpcNodeDown(node, logPrefix, err)
@@ -109,7 +122,7 @@ func runEvmWsLogListener(ctx context.Context, logPrefix string, resolveNode evmN
 		log.Sugar.Infof("%s connected, subscribed to Transfer logs using WSS node %s", logPrefix, nodeLabel)
 
 		connectedAt := time.Now()
-		recvErr := recvLoop(ctx, client, sub, logsCh, logPrefix, handleLog)
+		recvErr := recvLoop(ctx, client, sub, logsCh, logPrefix, query, handleLog)
 
 		if ctx.Err() != nil {
 			return
@@ -126,6 +139,21 @@ func runEvmWsLogListener(ctx context.Context, logPrefix string, resolveNode evmN
 			return
 		}
 	}
+}
+
+func subscribeEvmTransferLogs(ctx context.Context, client *ethclient.Client, logPrefix string, query ethereum.FilterQuery, logsCh chan<- types.Log) (ethereum.Subscription, error) {
+	if countEvmRecipientTopics(query) > maxEvmFilterTopicRecipients {
+		log.Sugar.Infof("%s watched recipients (%d) exceed RPC topic filter limit (%d), subscribing without topics[2] and filtering in memory",
+			logPrefix, countEvmRecipientTopics(query), maxEvmFilterTopicRecipients)
+		return client.SubscribeFilterLogs(ctx, omitEvmRecipientTopics(query), logsCh)
+	}
+
+	sub, err := client.SubscribeFilterLogs(ctx, query, logsCh)
+	if err != nil && countEvmRecipientTopics(query) > 0 && isEvmSubscribeFilterLimitError(err) {
+		log.Sugar.Warnf("%s subscribe with recipient topics rejected (%v), retrying without topics[2]", logPrefix, err)
+		return client.SubscribeFilterLogs(ctx, omitEvmRecipientTopics(query), logsCh)
+	}
+	return sub, err
 }
 
 func evmRecipientTopicHashes(wallets []mdb.WalletAddress) []common.Hash {
@@ -176,7 +204,143 @@ func evmTransferQuery(contracts []common.Address, recipientTopics []common.Hash)
 	}
 }
 
-func backfillRecentEVMLogs(ctx context.Context, client *ethclient.Client, logPrefix string, query ethereum.FilterQuery, handleLog evmLogHandler) bool {
+func countEvmRecipientTopics(query ethereum.FilterQuery) int {
+	if len(query.Topics) < 3 {
+		return 0
+	}
+	return len(query.Topics[2])
+}
+
+func omitEvmRecipientTopics(query ethereum.FilterQuery) ethereum.FilterQuery {
+	var eventTopics []common.Hash
+	if len(query.Topics) > 0 && len(query.Topics[0]) > 0 {
+		eventTopics = append([]common.Hash(nil), query.Topics[0]...)
+	} else {
+		eventTopics = []common.Hash{transferEventHash}
+	}
+	return ethereum.FilterQuery{
+		Addresses: append([]common.Address(nil), query.Addresses...),
+		Topics: [][]common.Hash{
+			eventTopics,
+		},
+	}
+}
+
+func batchEvmRecipientFilterQueries(query ethereum.FilterQuery, batchSize int) []ethereum.FilterQuery {
+	if batchSize <= 0 || len(query.Topics) < 3 || len(query.Topics[2]) <= batchSize {
+		return []ethereum.FilterQuery{query}
+	}
+	recipients := query.Topics[2]
+	var topic0, topic1 []common.Hash
+	if len(query.Topics[0]) > 0 {
+		topic0 = append([]common.Hash(nil), query.Topics[0]...)
+	}
+	if len(query.Topics[1]) > 0 {
+		topic1 = append([]common.Hash(nil), query.Topics[1]...)
+	}
+	addrs := append([]common.Address(nil), query.Addresses...)
+
+	batches := make([]ethereum.FilterQuery, 0, (len(recipients)+batchSize-1)/batchSize)
+	for i := 0; i < len(recipients); i += batchSize {
+		end := i + batchSize
+		if end > len(recipients) {
+			end = len(recipients)
+		}
+		slice := append([]common.Hash(nil), recipients[i:end]...)
+		batches = append(batches, ethereum.FilterQuery{
+			Addresses: addrs,
+			Topics: [][]common.Hash{
+				topic0,
+				topic1,
+				slice,
+			},
+		})
+	}
+	return batches
+}
+
+func buildAllowedContractSet(query ethereum.FilterQuery) map[common.Address]struct{} {
+	if len(query.Addresses) == 0 {
+		return nil
+	}
+	m := make(map[common.Address]struct{}, len(query.Addresses))
+	for _, addr := range query.Addresses {
+		m[addr] = struct{}{}
+	}
+	return m
+}
+
+func buildAllowedRecipientTopicSet(query ethereum.FilterQuery) map[common.Hash]struct{} {
+	if len(query.Topics) < 3 || len(query.Topics[2]) == 0 {
+		return nil
+	}
+	m := make(map[common.Hash]struct{}, len(query.Topics[2]))
+	for _, topic := range query.Topics[2] {
+		m[topic] = struct{}{}
+	}
+	return m
+}
+
+func matchesEvmTransferLog(vLog types.Log, query ethereum.FilterQuery, allowedContracts map[common.Address]struct{}, allowedRecipients map[common.Hash]struct{}) bool {
+	if len(allowedContracts) > 0 {
+		if _, ok := allowedContracts[vLog.Address]; !ok {
+			return false
+		}
+	}
+	if len(query.Topics) > 0 && len(query.Topics[0]) > 0 {
+		if len(vLog.Topics) == 0 {
+			return false
+		}
+		matchedEvent := false
+		for _, want := range query.Topics[0] {
+			if vLog.Topics[0] == want {
+				matchedEvent = true
+				break
+			}
+		}
+		if !matchedEvent {
+			return false
+		}
+	}
+	if len(allowedRecipients) > 0 {
+		if len(vLog.Topics) < 3 {
+			return false
+		}
+		if _, ok := allowedRecipients[vLog.Topics[2]]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func computeEvmBackfillRange(network string, toBlock uint64) (fromBlock uint64, shouldScan bool) {
+	minFromBlock := uint64(0)
+	if toBlock > evmBackfillBlockWindow {
+		minFromBlock = toBlock - evmBackfillBlockWindow
+	}
+	fromBlock = minFromBlock
+
+	if network == "" {
+		return fromBlock, true
+	}
+	lastScanned, ok := data.GetChainLastScannedBlock(network)
+	if !ok {
+		return fromBlock, true
+	}
+	// Ignore implausible future watermarks if chain state was reset.
+	if lastScanned > toBlock+evmBackfillBlockWindow {
+		return fromBlock, true
+	}
+	if lastScanned >= toBlock {
+		return toBlock, false
+	}
+	if nextBlock := lastScanned + 1; nextBlock > fromBlock {
+		fromBlock = nextBlock
+	}
+	return fromBlock, true
+}
+
+func backfillRecentEVMLogs(ctx context.Context, client *ethclient.Client, network string, logPrefix string, query ethereum.FilterQuery, handleLog evmLogHandler) bool {
 	latest, err := client.HeaderByNumber(ctx, nil)
 	if err != nil {
 		log.Sugar.Warnf("%s backfill latest block: %v", logPrefix, err)
@@ -194,10 +358,18 @@ func backfillRecentEVMLogs(ctx context.Context, client *ethclient.Client, logPre
 	}
 
 	toBlock := latestNumber + 1 - confirmations
-	fromBlock := uint64(0)
-	if toBlock > evmBackfillBlockWindow {
-		fromBlock = toBlock - evmBackfillBlockWindow
+	fromBlock, shouldScan := computeEvmBackfillRange(network, toBlock)
+	if !shouldScan {
+		return true
 	}
+
+	chunkSize := config.GetEVMBackfillChunkSize()
+	batchQueries := batchEvmRecipientFilterQueries(query, maxEvmFilterTopicRecipients)
+	unfilteredQuery := []ethereum.FilterQuery{omitEvmRecipientTopics(query)}
+	useUnfilteredTopics := false
+
+	allowedContracts := buildAllowedContractSet(query)
+	allowedRecipients := buildAllowedRecipientTopicSet(query)
 
 	processed := 0
 	for start := fromBlock; start <= toBlock; {
@@ -205,21 +377,86 @@ func backfillRecentEVMLogs(ctx context.Context, client *ethclient.Client, logPre
 			return false
 		}
 
-		end := start + evmBackfillChunkSize - 1
-		if end > toBlock {
+		end := start + chunkSize - 1
+		if end < start || end > toBlock {
 			end = toBlock
 		}
 
-		chunkQuery := query
-		chunkQuery.FromBlock = new(big.Int).SetUint64(start)
-		chunkQuery.ToBlock = new(big.Int).SetUint64(end)
-		logs, err := client.FilterLogs(ctx, chunkQuery)
-		if err != nil {
-			log.Sugar.Warnf("%s backfill logs blocks=%d-%d: %v", logPrefix, start, end, err)
-			return false
+		activeQueries := batchQueries
+		if useUnfilteredTopics {
+			activeQueries = unfilteredQuery
 		}
 
-		for _, vLog := range logs {
+		var (
+			chunkLogs   []types.Log
+			seenInChunk = make(map[evmLogDedupeKey]struct{})
+			retryChunk  bool
+		)
+
+		for _, baseQuery := range activeQueries {
+			if ctx.Err() != nil {
+				return false
+			}
+			chunkQuery := baseQuery
+			chunkQuery.FromBlock = new(big.Int).SetUint64(start)
+			chunkQuery.ToBlock = new(big.Int).SetUint64(end)
+
+			logs, err := client.FilterLogs(ctx, chunkQuery)
+			if err != nil {
+				span := end - start + 1
+				if isEvmBlockRangeLimitError(err) && span > minEvmBackfillChunkSize {
+					nextChunk := span / 2
+					if nextChunk < minEvmBackfillChunkSize {
+						nextChunk = minEvmBackfillChunkSize
+					}
+					log.Sugar.Warnf("%s backfill range limit on blocks=%d-%d (span=%d), halving chunk size to %d: %v",
+						logPrefix, start, end, span, nextChunk, err)
+					chunkSize = nextChunk
+					retryChunk = true
+					break
+				}
+				if !useUnfilteredTopics && countEvmRecipientTopics(chunkQuery) > 0 && isEvmTopicLimitError(err) {
+					log.Sugar.Warnf("%s backfill recipient topics rejected on blocks=%d-%d, falling back to in-memory filter: %v",
+						logPrefix, start, end, err)
+					useUnfilteredTopics = true
+					retryChunk = true
+					break
+				}
+				log.Sugar.Warnf("%s backfill logs blocks=%d-%d: %v", logPrefix, start, end, err)
+				return false
+			}
+
+			for _, vLog := range logs {
+				if !matchesEvmTransferLog(vLog, query, allowedContracts, allowedRecipients) {
+					continue
+				}
+				key := evmLogDedupeKey{
+					blockHash: vLog.BlockHash,
+					txHash:    vLog.TxHash,
+					index:     vLog.Index,
+				}
+				if _, dup := seenInChunk[key]; dup {
+					continue
+				}
+				seenInChunk[key] = struct{}{}
+				chunkLogs = append(chunkLogs, vLog)
+			}
+		}
+
+		if retryChunk {
+			continue
+		}
+
+		if len(activeQueries) > 1 && len(chunkLogs) > 1 {
+			sort.Slice(chunkLogs, func(i, j int) bool {
+				if chunkLogs[i].BlockNumber != chunkLogs[j].BlockNumber {
+					return chunkLogs[i].BlockNumber < chunkLogs[j].BlockNumber
+				}
+				return chunkLogs[i].Index < chunkLogs[j].Index
+			})
+		}
+
+		for _, vLog := range chunkLogs {
 			if ctx.Err() != nil {
 				return false
 			}
@@ -229,6 +466,10 @@ func backfillRecentEVMLogs(ctx context.Context, client *ethclient.Client, logPre
 			}
 			handleLog(client, vLog, blockTsMs)
 			processed++
+		}
+
+		if network != "" {
+			data.SetChainLastScannedBlock(network, end)
 		}
 
 		if end == toBlock {
@@ -243,11 +484,68 @@ func backfillRecentEVMLogs(ctx context.Context, client *ethclient.Client, logPre
 	return true
 }
 
-func recvLoop(ctx context.Context, client *ethclient.Client, sub ethereum.Subscription, logsCh <-chan types.Log, logPrefix string, handleLog evmLogHandler) error {
+func isEvmBlockRangeLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coded rpcCodedError
+	if errors.As(err, &coded) && coded.ErrorCode() == -32005 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pattern := range []string{
+		"limit exceeded",
+		"-32005",
+		"block range",
+		"ranges over",
+		"max block",
+		"maximum block",
+		"too many blocks",
+		"exceed maximum",
+		"exceeds max",
+		"query returned more than",
+		"response size exceeded",
+		"log response size",
+		"range is too large",
+		"too wide",
+	} {
+		if strings.Contains(msg, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEvmTopicLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pattern := range []string{
+		"topic",
+		"filter",
+		"invalid params",
+		"-32602",
+	} {
+		if strings.Contains(msg, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEvmSubscribeFilterLimitError(err error) bool {
+	return isEvmTopicLimitError(err) || isEvmBlockRangeLimitError(err)
+}
+
+func recvLoop(ctx context.Context, client *ethclient.Client, sub ethereum.Subscription, logsCh <-chan types.Log, logPrefix string, query ethereum.FilterQuery, handleLog evmLogHandler) error {
 	defer func() {
 		sub.Unsubscribe()
 		client.Close()
 	}()
+
+	allowedContracts := buildAllowedContractSet(query)
+	allowedRecipients := buildAllowedRecipientTopicSet(query)
 
 	for {
 		select {
@@ -258,14 +556,16 @@ func recvLoop(ctx context.Context, client *ethclient.Client, sub ethereum.Subscr
 			if err != nil {
 				log.Sugar.Warnf("%s subscription error: %v, reconnecting", logPrefix, err)
 				return fmt.Errorf("subscription error")
-			} else {
-				log.Sugar.Warnf("%s subscription closed, reconnecting", logPrefix)
-				return fmt.Errorf("subscription closed")
 			}
+			log.Sugar.Warnf("%s subscription closed, reconnecting", logPrefix)
+			return fmt.Errorf("subscription closed")
 		case vLog, ok := <-logsCh:
 			if !ok {
 				log.Sugar.Warnf("%s log channel closed, reconnecting", logPrefix)
 				return fmt.Errorf("log channel closed")
+			}
+			if !matchesEvmTransferLog(vLog, query, allowedContracts, allowedRecipients) {
+				continue
 			}
 			blockTsMs, ok := waitForConfirmedEVMLog(ctx, client, vLog, logPrefix)
 			if !ok {

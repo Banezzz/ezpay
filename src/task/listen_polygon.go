@@ -78,7 +78,7 @@ func runPolygonListener(contracts []common.Address) {
 
 	query := evmTransferQuery(contracts, recipientTopics)
 
-	runEvmWsLogListener(ctx, "[POLYGON-WS]", func() (*mdb.RpcNode, bool) {
+	runEvmWsLogListener(ctx, mdb.NetworkPolygon, "[POLYGON-WS]", func() (*mdb.RpcNode, bool) {
 		return resolveChainWsNode(mdb.NetworkPolygon, "[POLYGON-WS]")
 	}, query, func(_ *ethclient.Client, vLog types.Log, blockTsMs int64) {
 		if len(vLog.Topics) < 3 {

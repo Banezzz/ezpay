@@ -84,7 +84,7 @@ func runEthereumListener(contracts []common.Address) {
 
 	query := evmTransferQuery(contracts, recipientTopics)
 
-	runEvmWsLogListener(ctx, "[ETH-WS]", func() (*mdb.RpcNode, bool) {
+	runEvmWsLogListener(ctx, mdb.NetworkEthereum, "[ETH-WS]", func() (*mdb.RpcNode, bool) {
 		return resolveChainWsNode(mdb.NetworkEthereum, "[ETH-WS]")
 	}, query, func(_ *ethclient.Client, vLog types.Log, blockTsMs int64) {
 		if len(vLog.Topics) < 3 {
