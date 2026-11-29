@@ -27,6 +27,9 @@ func TestInstallDefaults(t *testing.T) {
 	if d.OrderExpirationTime != 10 {
 		t.Errorf("OrderExpirationTime = %d, want 10", d.OrderExpirationTime)
 	}
+	if d.OrderNoticeMaxRetry != 5 {
+		t.Errorf("OrderNoticeMaxRetry = %d, want 5", d.OrderNoticeMaxRetry)
+	}
 }
 
 func TestWriteEnvFile(t *testing.T) {

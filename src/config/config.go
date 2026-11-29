@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -569,10 +570,16 @@ func GetQueuePollInterval() time.Duration {
 	return time.Duration(interval) * time.Millisecond
 }
 
+const DefaultOrderNoticeMaxRetry = 5
+
 func GetOrderNoticeMaxRetry() int {
-	retry := viper.GetInt("order_notice_max_retry")
-	if retry < 0 {
-		return 0
+	raw := strings.TrimSpace(viper.GetString("order_notice_max_retry"))
+	if raw == "" {
+		return DefaultOrderNoticeMaxRetry
+	}
+	retry, err := strconv.Atoi(raw)
+	if err != nil || retry < 0 {
+		return DefaultOrderNoticeMaxRetry
 	}
 	return retry
 }

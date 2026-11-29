@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/spf13/viper"
 )
 
 var blockedCallbackCIDRs = mustParseCallbackCIDRs([]string{
@@ -92,7 +93,7 @@ func ValidateOutboundURL(rawURL string) error {
 	if host == "" {
 		return errors.New("callback url host is empty")
 	}
-	if callbackPrivateNetworksAllowed() {
+	if callbackPrivateNetworksAllowed() || isAllowedCallbackHost(host) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -110,19 +111,30 @@ func safeCallbackDialContext(ctx context.Context, network, address string) (net.
 	if err != nil {
 		return nil, err
 	}
-	if !callbackPrivateNetworksAllowed() {
+	if !callbackPrivateNetworksAllowed() && !isAllowedCallbackHost(host) {
 		for _, ip := range ips {
 			if isBlockedCallbackIP(ip) {
 				return nil, fmt.Errorf("callback host resolves to blocked address %s", ip.String())
 			}
 		}
 	}
-	ip, err := selectDialIP(ips, network)
-	if err != nil {
-		return nil, err
+	candidates := selectDialIPs(ips, network)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no callback address compatible with network %s", network)
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	var lastErr error
+	for _, ip := range candidates {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 func validateCallbackHost(ctx context.Context, host string) error {
@@ -158,7 +170,8 @@ func resolveCallbackIPs(ctx context.Context, host string) ([]net.IP, error) {
 	return ips, nil
 }
 
-func selectDialIP(ips []net.IP, network string) (net.IP, error) {
+func selectDialIPs(ips []net.IP, network string) []net.IP {
+	out := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
 		if strings.HasSuffix(network, "4") && ip.To4() == nil {
 			continue
@@ -166,13 +179,54 @@ func selectDialIP(ips []net.IP, network string) (net.IP, error) {
 		if strings.HasSuffix(network, "6") && ip.To4() != nil {
 			continue
 		}
-		return ip, nil
+		out = append(out, ip)
 	}
-	return nil, fmt.Errorf("no callback address compatible with network %s", network)
+	return out
 }
 
 func callbackPrivateNetworksAllowed() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("EZPAY_ALLOW_PRIVATE_CALLBACKS")), "true")
+	if raw, ok := os.LookupEnv("EZPAY_ALLOW_PRIVATE_CALLBACKS"); ok {
+		return strings.EqualFold(strings.TrimSpace(raw), "true")
+	}
+	return strings.EqualFold(strings.TrimSpace(viper.GetString("EZPAY_ALLOW_PRIVATE_CALLBACKS")), "true")
+}
+
+func isAllowedCallbackHost(host string) bool {
+	target := normalizeCallbackHostname(host)
+	if target == "" {
+		return false
+	}
+	raw, ok := os.LookupEnv("EZPAY_ALLOWED_CALLBACK_HOSTS")
+	if !ok {
+		raw = viper.GetString("EZPAY_ALLOWED_CALLBACK_HOSTS")
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		if allowed := normalizeCallbackHostname(entry); allowed != "" && allowed == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCallbackHostname(raw string) string {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return ""
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	} else if h, _, err := net.SplitHostPort(host); err == nil && !strings.Contains(h, ":") {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" || host == "*" {
+		return ""
+	}
+	return host
 }
 
 func isBlockedCallbackIP(ip net.IP) bool {
