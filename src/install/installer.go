@@ -58,8 +58,8 @@ type InstallRequest struct {
 	LogSavePath string `json:"log_save_path" form:"log_save_path" example:"./logs"`
 	// Minutes before an unpaid order expires (default: 10)
 	OrderExpirationTime int `json:"order_expiration_time" form:"order_expiration_time" example:"10"`
-	// Maximum webhook retry attempts (default: 1)
-	OrderNoticeMaxRetry int `json:"order_notice_max_retry" form:"order_notice_max_retry" example:"1"`
+	// Maximum webhook retry attempts (default: 5)
+	OrderNoticeMaxRetry int `json:"order_notice_max_retry" form:"order_notice_max_retry" example:"5"`
 }
 
 // InstallDefaults returns sensible default values for the install form.
@@ -72,7 +72,7 @@ func InstallDefaults() InstallRequest {
 		RuntimeRootPath:     "./runtime",
 		LogSavePath:         "./logs",
 		OrderExpirationTime: 10,
-		OrderNoticeMaxRetry: 1,
+		OrderNoticeMaxRetry: 5,
 	}
 }
 

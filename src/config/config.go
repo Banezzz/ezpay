@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -392,12 +393,42 @@ func normalizeOrigin(raw string) string {
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 }
 
+const (
+	DefaultEVMBackfillChunkSize uint64 = 50
+	MinEVMBackfillChunkSize     uint64 = 5
+	MaxEVMBackfillChunkSize     uint64 = 1200
+)
+
 func GetEVMConfirmations() uint64 {
 	confirmations := viper.GetInt("evm_confirmations")
 	if confirmations <= 0 {
 		return 12
 	}
 	return uint64(confirmations)
+}
+
+func GetEVMBackfillChunkSize() uint64 {
+	raw := strings.TrimSpace(os.Getenv("EZPAY_EVM_BACKFILL_CHUNK_SIZE"))
+	if raw == "" {
+		raw = strings.TrimSpace(viper.GetString("EZPAY_EVM_BACKFILL_CHUNK_SIZE"))
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(viper.GetString("evm_backfill_chunk_size"))
+	}
+	if raw == "" {
+		return DefaultEVMBackfillChunkSize
+	}
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || n == 0 {
+		return DefaultEVMBackfillChunkSize
+	}
+	if n < MinEVMBackfillChunkSize {
+		return MinEVMBackfillChunkSize
+	}
+	if n > MaxEVMBackfillChunkSize {
+		return MaxEVMBackfillChunkSize
+	}
+	return n
 }
 
 func GetRateApiUrl() string {
@@ -569,10 +600,16 @@ func GetQueuePollInterval() time.Duration {
 	return time.Duration(interval) * time.Millisecond
 }
 
+const DefaultOrderNoticeMaxRetry = 5
+
 func GetOrderNoticeMaxRetry() int {
-	retry := viper.GetInt("order_notice_max_retry")
-	if retry < 0 {
-		return 0
+	raw := strings.TrimSpace(viper.GetString("order_notice_max_retry"))
+	if raw == "" {
+		return DefaultOrderNoticeMaxRetry
+	}
+	retry, err := strconv.Atoi(raw)
+	if err != nil || retry < 0 {
+		return DefaultOrderNoticeMaxRetry
 	}
 	return retry
 }

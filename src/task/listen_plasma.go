@@ -78,7 +78,7 @@ func runPlasmaListener(contracts []common.Address) {
 
 	query := evmTransferQuery(contracts, recipientTopics)
 
-	runEvmWsLogListener(ctx, "[PLASMA-WS]", func() (*mdb.RpcNode, bool) {
+	runEvmWsLogListener(ctx, mdb.NetworkPlasma, "[PLASMA-WS]", func() (*mdb.RpcNode, bool) {
 		return resolveChainWsNode(mdb.NetworkPlasma, "[PLASMA-WS]")
 	}, query, func(_ *ethclient.Client, vLog types.Log, blockTsMs int64) {
 		if len(vLog.Topics) < 3 {

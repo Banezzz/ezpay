@@ -407,3 +407,32 @@ func TestGetRateForCoinCallsRateAPIOnceForUsdtCnyFailure(t *testing.T) {
 		t.Fatalf("rate api call count = %d, want 1", callCount)
 	}
 }
+
+func TestGetOrderNoticeMaxRetryDefaultsToFiveAndHonorsExplicitConfig(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+
+	if got := GetOrderNoticeMaxRetry(); got != 5 {
+		t.Fatalf("GetOrderNoticeMaxRetry() unset = %d, want 5", got)
+	}
+
+	viper.Set("order_notice_max_retry", -1)
+	if got := GetOrderNoticeMaxRetry(); got != 5 {
+		t.Fatalf("GetOrderNoticeMaxRetry() negative = %d, want 5", got)
+	}
+
+	viper.Set("order_notice_max_retry", "invalid")
+	if got := GetOrderNoticeMaxRetry(); got != 5 {
+		t.Fatalf("GetOrderNoticeMaxRetry() invalid = %d, want 5", got)
+	}
+
+	viper.Set("order_notice_max_retry", 0)
+	if got := GetOrderNoticeMaxRetry(); got != 0 {
+		t.Fatalf("GetOrderNoticeMaxRetry() explicit 0 = %d, want 0", got)
+	}
+
+	viper.Set("order_notice_max_retry", 8)
+	if got := GetOrderNoticeMaxRetry(); got != 8 {
+		t.Fatalf("GetOrderNoticeMaxRetry() explicit 8 = %d, want 8", got)
+	}
+}
